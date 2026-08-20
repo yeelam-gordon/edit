@@ -250,6 +250,10 @@ impl State {
         self.documents.active().is_some_and(|document| document.markdown_preview_enabled())
     }
 
+    pub fn word_wrap_control_available(&self) -> bool {
+        self.documents.active().is_some() && !self.markdown_preview_enabled()
+    }
+
     pub fn toggle_markdown_preview(&mut self) {
         let Some(document) = self.documents.active_mut() else {
             return;
@@ -318,5 +322,30 @@ pub fn draw_error_log(ctx: &mut Context, state: &mut State) {
     }
     if ctx.modal_end() {
         state.error_log_count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edit::lsh::LANGUAGES;
+
+    #[test]
+    fn preview_hides_word_wrap_control_without_changing_document_setting() {
+        let mut state = State::new().unwrap();
+        let document = state.documents.add_untitled().unwrap();
+        let markdown = LANGUAGES.iter().find(|language| language.id == "markdown").unwrap();
+        document.buffer.borrow_mut().set_language(Some(markdown));
+        document.buffer.borrow_mut().set_word_wrap(true);
+
+        assert!(state.word_wrap_control_available());
+        state.toggle_markdown_preview();
+
+        assert!(!state.word_wrap_control_available());
+        assert!(state.documents.active().unwrap().buffer.borrow().is_word_wrap_enabled());
+
+        state.toggle_markdown_preview();
+        assert!(state.word_wrap_control_available());
+        assert!(state.documents.active().unwrap().buffer.borrow().is_word_wrap_enabled());
     }
 }
