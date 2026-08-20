@@ -242,9 +242,13 @@ pub(super) fn parse_inline(text: &str) -> Vec<InlineSpan> {
     parse_inline_styled(text, InlineStyle::default())
 }
 
+// Markdown previews may contain untrusted input. Sixteen emphasis levels are well beyond
+// realistic formatting needs while bounding recursive stack use and delimiter-search work.
+const MAX_EMPHASIS_NESTING_DEPTH: usize = 16;
+
 fn parse_inline_styled(text: &str, base_style: InlineStyle) -> Vec<InlineSpan> {
     let mut metrics = InlineSearchMetrics::default();
-    parse_inline_styled_with_metrics(text, base_style, &mut metrics)
+    parse_inline_styled_with_metrics(text, base_style, &mut metrics, 0)
 }
 
 struct BacktickSearch {
@@ -437,6 +441,7 @@ fn parse_inline_styled_with_metrics(
     text: &str,
     base_style: InlineStyle,
     metrics: &mut InlineSearchMetrics,
+    emphasis_depth: usize,
 ) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
     let mut backtick_search = None;
@@ -490,6 +495,12 @@ fn parse_inline_styled_with_metrics(
         .into_iter()
         .find(|(delimiter, _)| remaining.starts_with(delimiter))
         {
+            if emphasis_depth >= MAX_EMPHASIS_NESTING_DEPTH {
+                push_span(&mut spans, delimiter, base_style);
+                offset += delimiter.len();
+                continue;
+            }
+
             let start = delimiter.len();
             if let Some(end) = remaining[start..].find(delimiter)
                 && end != 0
@@ -501,6 +512,7 @@ fn parse_inline_styled_with_metrics(
                         &remaining[start..end],
                         base_style.with(style),
                         metrics,
+                        emphasis_depth + 1,
                     ),
                 );
                 offset += end + start;
@@ -517,6 +529,7 @@ fn parse_inline_styled_with_metrics(
                     &text[link.label_start..link.label_end],
                     base_style.with(InlineStyle::LINK),
                     metrics,
+                    emphasis_depth,
                 ),
             );
             push_span(&mut spans, " (", base_style.with(InlineStyle::LINK));
@@ -541,7 +554,7 @@ fn parse_inline_styled_with_metrics(
 #[cfg(test)]
 fn parse_inline_with_metrics(text: &str) -> (Vec<InlineSpan>, InlineSearchMetrics) {
     let mut metrics = InlineSearchMetrics::default();
-    let spans = parse_inline_styled_with_metrics(text, InlineStyle::default(), &mut metrics);
+    let spans = parse_inline_styled_with_metrics(text, InlineStyle::default(), &mut metrics, 0);
     (spans, metrics)
 }
 
@@ -644,6 +657,55 @@ mod tests {
         assert!(spans.iter().any(|span| span.text == "code" && span.style.is_code()));
         assert!(spans.iter().any(|span| span.text.contains("link") && span.style.is_link()));
         assert!(spans.iter().any(|span| span.text.contains("https://example.com")));
+    }
+
+    #[test]
+    fn parses_normally_nested_emphasis() {
+        let spans = parse_inline("**bold *italic ~~strike~~* end**");
+
+        assert_eq!(spans_text(&spans), "bold italic strike end");
+        assert!(spans.iter().any(|span| {
+            span.text == "bold " && span.style.is_bold() && !span.style.is_italic()
+        }));
+        assert!(spans.iter().any(|span| {
+            span.text == "italic "
+                && span.style.is_bold()
+                && span.style.is_italic()
+                && !span.style.is_strikethrough()
+        }));
+        assert!(spans.iter().any(|span| {
+            span.text == "strike"
+                && span.style.is_bold()
+                && span.style.is_italic()
+                && span.style.is_strikethrough()
+        }));
+    }
+
+    #[test]
+    fn deeply_nested_emphasis_preserves_delimiters_at_the_depth_limit() {
+        const TARGET_LEN: usize = 32 * 1024;
+        const INNER_PATTERN: &str = "_nested_ ";
+        const PREFIX: &str = "~~**__*";
+        const SUFFIX: &str = "*__**~~";
+
+        let inner =
+            INNER_PATTERN.repeat((TARGET_LEN - PREFIX.len() - SUFFIX.len()) / INNER_PATTERN.len());
+        let source = format!("{PREFIX}{inner}{SUFFIX}");
+        assert!(source.len() <= TARGET_LEN);
+        assert!(source.len() >= TARGET_LEN - INNER_PATTERN.len());
+
+        let mut metrics = InlineSearchMetrics::default();
+        let spans = parse_inline_styled_with_metrics(
+            &source,
+            InlineStyle::default(),
+            &mut metrics,
+            MAX_EMPHASIS_NESTING_DEPTH - 4,
+        );
+
+        assert_eq!(spans_text(&spans), inner);
+        assert!(spans.iter().all(|span| {
+            span.style.is_bold() && span.style.is_italic() && span.style.is_strikethrough()
+        }));
     }
 
     #[test]
