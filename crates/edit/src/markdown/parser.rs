@@ -1,19 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{InlineSpan, InlineStyle, push_span};
+use super::{Block, InlineSpan, InlineStyle, push_span};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Block {
-    Heading { level: u8, spans: Vec<InlineSpan> },
-    Paragraph(Vec<InlineSpan>),
-    ListItem { marker: String, spans: Vec<InlineSpan> },
-    Quote(Vec<InlineSpan>),
-    Rule,
-    Code(Vec<String>),
-}
-
-pub(super) fn parse_blocks(source: &str) -> Vec<Block> {
+pub fn parse(source: &str) -> Vec<Block> {
     let lines: Vec<_> = source.lines().collect();
     let mut blocks = Vec::new();
     let mut paragraph = String::new();
@@ -27,6 +17,12 @@ pub(super) fn parse_blocks(source: &str) -> Vec<Block> {
         if trimmed.is_empty() {
             flush_paragraph(&mut blocks, &mut paragraph);
             index += 1;
+            continue;
+        }
+
+        if indented_code(line).is_some() {
+            flush_paragraph(&mut blocks, &mut paragraph);
+            blocks.push(Block::Code(consume_indented_code(&lines, &mut index)));
             continue;
         }
 
@@ -60,18 +56,54 @@ pub(super) fn parse_blocks(source: &str) -> Vec<Block> {
             blocks.push(Block::Rule);
         } else if let Some((marker, text)) = list_item(trimmed_start) {
             flush_paragraph(&mut blocks, &mut paragraph);
-            blocks.push(Block::ListItem { marker, spans: parse_inline(text) });
-        } else if let Some(text) = trimmed_start.strip_prefix('>') {
-            flush_paragraph(&mut blocks, &mut paragraph);
-            blocks.push(Block::Quote(parse_inline_styled(
-                text.strip_prefix(' ').unwrap_or(text),
-                InlineStyle::ITALIC,
-            )));
-        } else {
-            if !paragraph.is_empty() {
-                paragraph.push(' ');
+            let mut content = text.to_string();
+            index += 1;
+
+            while index < lines.len() {
+                let continuation = lines[index];
+                let continuation_trimmed = continuation.trim();
+                if continuation_trimmed.is_empty() || list_item(continuation.trim_start()).is_some()
+                {
+                    break;
+                }
+
+                let indented = continuation.len() != continuation.trim_start().len();
+                if !indented && starts_block(continuation) {
+                    break;
+                }
+
+                append_flowing_text(&mut content, continuation_trimmed);
+                index += 1;
             }
-            paragraph.push_str(trimmed);
+
+            blocks.push(Block::ListItem { marker, spans: parse_inline(&content) });
+            continue;
+        } else if trimmed_start.starts_with('>') {
+            flush_paragraph(&mut blocks, &mut paragraph);
+            let mut quote = String::new();
+
+            while index < lines.len() {
+                let Some(text) = quote_text(lines[index]) else {
+                    break;
+                };
+                let text = text.trim();
+                if text.is_empty() {
+                    if !quote.is_empty() {
+                        blocks.push(Block::Quote(parse_inline_styled(&quote, InlineStyle::ITALIC)));
+                        quote.clear();
+                    }
+                } else {
+                    append_flowing_text(&mut quote, text);
+                }
+                index += 1;
+            }
+
+            if !quote.is_empty() {
+                blocks.push(Block::Quote(parse_inline_styled(&quote, InlineStyle::ITALIC)));
+            }
+            continue;
+        } else {
+            append_flowing_text(&mut paragraph, trimmed);
         }
 
         index += 1;
@@ -81,6 +113,13 @@ pub(super) fn parse_blocks(source: &str) -> Vec<Block> {
     blocks
 }
 
+fn append_flowing_text(text: &mut String, continuation: &str) {
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text.push_str(continuation);
+}
+
 fn flush_paragraph(blocks: &mut Vec<Block>, paragraph: &mut String) {
     if paragraph.is_empty() {
         return;
@@ -88,6 +127,46 @@ fn flush_paragraph(blocks: &mut Vec<Block>, paragraph: &mut String) {
 
     blocks.push(Block::Paragraph(parse_inline(paragraph)));
     paragraph.clear();
+}
+
+fn consume_indented_code(lines: &[&str], index: &mut usize) -> Vec<String> {
+    let mut code = Vec::new();
+    let mut blank_lines = 0;
+
+    while *index < lines.len() {
+        let line = lines[*index];
+        if let Some(text) = indented_code(line) {
+            code.extend((0..blank_lines).map(|_| String::new()));
+            blank_lines = 0;
+            code.push(text.to_string());
+            *index += 1;
+        } else if line.trim().is_empty() {
+            blank_lines += 1;
+            *index += 1;
+        } else {
+            break;
+        }
+    }
+
+    code
+}
+
+fn indented_code(line: &str) -> Option<&str> {
+    line.strip_prefix('\t').or_else(|| line.strip_prefix("    "))
+}
+
+fn quote_text(line: &str) -> Option<&str> {
+    let text = line.trim_start().strip_prefix('>')?;
+    Some(text.strip_prefix(' ').unwrap_or(text))
+}
+
+fn starts_block(line: &str) -> bool {
+    let line = line.trim_start();
+    fence_start(line).is_some()
+        || heading(line).is_some()
+        || horizontal_rule(line)
+        || list_item(line).is_some()
+        || line.starts_with('>')
 }
 
 fn fence_start(line: &str) -> Option<(char, usize)> {
@@ -478,7 +557,7 @@ mod tests {
 
     #[test]
     fn parses_supported_block_types() {
-        let blocks = parse_blocks(
+        let blocks = parse(
             "# Heading\n\nParagraph\n\n- bullet\n2. ordered\n> quote\n---\n```rust\nfn main() {}\n```\n",
         );
 
@@ -489,6 +568,69 @@ mod tests {
         assert!(matches!(blocks[4], Block::Quote(_)));
         assert!(matches!(blocks[5], Block::Rule));
         assert!(matches!(&blocks[6], Block::Code(lines) if lines == &["fn main() {}"]));
+    }
+
+    fn spans_text(spans: &[InlineSpan]) -> String {
+        spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn consecutive_blockquote_lines_flow_until_a_blank_line() {
+        let blocks = parse("> first line\n> second line\n> third line\n\n> fourth\n> fifth\n");
+
+        assert_eq!(blocks.len(), 2);
+        let Block::Quote(first) = &blocks[0] else {
+            panic!("expected first quote");
+        };
+        let Block::Quote(second) = &blocks[1] else {
+            panic!("expected second quote");
+        };
+        assert_eq!(spans_text(first), "first line second line third line");
+        assert_eq!(spans_text(second), "fourth fifth");
+        assert!(first.iter().chain(second).all(|span| span.style.is_italic()));
+    }
+
+    #[test]
+    fn list_items_include_indented_and_lazy_continuations() {
+        let blocks = parse(
+            "- unordered\n  indented continuation\nlazy continuation\n2. ordered\n    ordered indented\nordered lazy\n- next\n",
+        );
+
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(
+            &blocks[0],
+            Block::ListItem { marker, spans }
+                if marker == "•"
+                    && spans_text(spans)
+                        == "unordered indented continuation lazy continuation"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            Block::ListItem { marker, spans }
+                if marker == "2."
+                    && spans_text(spans) == "ordered ordered indented ordered lazy"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            Block::ListItem { marker, spans } if marker == "•" && spans_text(spans) == "next"
+        ));
+    }
+
+    #[test]
+    fn parses_tab_and_four_space_indented_code_blocks() {
+        let blocks = parse(
+            "\tfirst\n    second\n\n\tthird\n\nparagraph\n    fourth\n   only three spaces\n",
+        );
+
+        assert!(matches!(
+            &blocks[0],
+            Block::Code(lines) if lines == &["first", "second", "", "third"]
+        ));
+        assert!(matches!(&blocks[1], Block::Paragraph(spans) if spans_text(spans) == "paragraph"));
+        assert!(matches!(&blocks[2], Block::Code(lines) if lines == &["fourth"]));
+        assert!(
+            matches!(&blocks[3], Block::Paragraph(spans) if spans_text(spans) == "only three spaces")
+        );
     }
 
     #[test]
@@ -506,7 +648,7 @@ mod tests {
 
     #[test]
     fn malformed_and_incomplete_markup_is_preserved_safely() {
-        let blocks = parse_blocks(
+        let blocks = parse(
             "Text **without a close and [broken](url\n\n> *unterminated\n\n```\nunterminated",
         );
 
@@ -581,7 +723,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../assets/highlighting-tests/markdown.md"
         ));
-        let blocks = parse_blocks(source);
+        let blocks = parse(source);
 
         for level in 1..=6 {
             assert!(

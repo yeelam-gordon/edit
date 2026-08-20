@@ -1,93 +1,19 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-mod layout;
-mod parser;
-
 use edit::buffer::RcTextBuffer;
 use edit::helpers::{CoordType, KIBI, MEBI};
+use edit::markdown::{Block, RenderedLine, parse, render as render_blocks, render_message};
+
+pub use edit::markdown::{InlineStyle, RenderedLineKind};
 
 use crate::localization::{LocId, loc};
-
-use self::layout::{render_blocks, render_message};
-use self::parser::{Block, parse_blocks};
 
 /// Markdown parsing and layout operate on the whole source, so previews are
 /// deliberately bounded to preserve the editor's large-file responsiveness.
 const MAX_PREVIEW_BYTES: usize = MEBI;
 /// Match LSH's safeguard against pathological single lines.
 const MAX_PREVIEW_LINE_BYTES: usize = 32 * KIBI;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InlineStyle(u8);
-
-impl InlineStyle {
-    const BOLD: Self = Self(1);
-    const ITALIC: Self = Self(2);
-    const STRIKETHROUGH: Self = Self(4);
-    const CODE: Self = Self(8);
-    const LINK: Self = Self(16);
-
-    pub(super) const fn with(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    pub const fn is_bold(self) -> bool {
-        self.0 & Self::BOLD.0 != 0
-    }
-
-    pub const fn is_italic(self) -> bool {
-        self.0 & Self::ITALIC.0 != 0
-    }
-
-    pub const fn is_strikethrough(self) -> bool {
-        self.0 & Self::STRIKETHROUGH.0 != 0
-    }
-
-    pub const fn is_code(self) -> bool {
-        self.0 & Self::CODE.0 != 0
-    }
-
-    pub const fn is_link(self) -> bool {
-        self.0 & Self::LINK.0 != 0
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InlineSpan {
-    pub text: String,
-    pub style: InlineStyle,
-}
-
-pub(super) fn push_span(spans: &mut Vec<InlineSpan>, text: &str, style: InlineStyle) {
-    if text.is_empty() {
-        return;
-    }
-
-    if let Some(last) = spans.last_mut()
-        && last.style == style
-    {
-        last.text.push_str(text);
-    } else {
-        spans.push(InlineSpan { text: text.to_string(), style });
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RenderedLineKind {
-    Text,
-    Heading(u8),
-    Quote,
-    Rule,
-    Code,
-    Unavailable,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderedLine {
-    pub kind: RenderedLineKind,
-    pub spans: Vec<InlineSpan>,
-}
 
 struct PreviewCache {
     source: Option<Vec<u8>>,
@@ -195,7 +121,7 @@ impl MarkdownPreview {
             {
                 self.parse_count += 1;
             }
-            parse_blocks(&source)
+            parse(&source)
         } else {
             Vec::new()
         };
