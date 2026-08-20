@@ -8,7 +8,7 @@ use std::{mem, vec};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use edit::helpers::*;
-use edit::{buffer, hash, json, lsh, oklab, simd, unicode};
+use edit::{buffer, hash, json, lsh, markdown, oklab, simd, unicode};
 use stdext::arena::{self, scratch_arena};
 use stdext::collections::BVec;
 use stdext::float::parse_f64_approx;
@@ -216,6 +216,28 @@ fn bench_lsh(c: &mut Criterion) {
     });
 }
 
+fn bench_markdown(c: &mut Criterion) {
+    let fixture = include_str!("../../../assets/highlighting-tests/markdown.md");
+    let suffix = "](unterminated [valid](ok)";
+    let adversarial_line = format!("{}{}\n", "[".repeat(32 * KIBI - suffix.len()), suffix);
+    let near_limit = adversarial_line.repeat(MEBI / adversarial_line.len());
+    assert!(near_limit.len() < MEBI);
+    assert!(near_limit.len() > MEBI - 2 * 32 * KIBI);
+
+    let mut group = c.benchmark_group("markdown");
+    group.sample_size(10);
+    for (name, source) in [("fixture", fixture), ("near-limit-adversarial", &near_limit)] {
+        group.throughput(Throughput::Bytes(source.len() as u64));
+        group.bench_with_input(BenchmarkId::new("parse-layout", name), source, |b, source| {
+            b.iter(|| {
+                let blocks = markdown::parse(black_box(source));
+                black_box(markdown::render(&blocks, 80));
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_oklab(c: &mut Criterion) {
     c.benchmark_group("oklab")
         .bench_function("StraightRgba::as_oklab", |b| {
@@ -324,6 +346,7 @@ fn bench(c: &mut Criterion) {
     bench_hash(c);
     bench_json(c);
     bench_lsh(c);
+    bench_markdown(c);
     bench_oklab(c);
     bench_simd_lines_fwd(c);
     bench_simd_memchr2(c);
