@@ -241,6 +241,42 @@ impl State {
         self.error_log_count = self.error_log.len().min(self.error_log_count + 1);
         true
     }
+
+    pub fn markdown_preview_available(&self) -> bool {
+        self.documents.active().is_some_and(|document| document.is_markdown())
+    }
+
+    pub fn markdown_preview_enabled(&self) -> bool {
+        self.documents.active().is_some_and(|document| document.markdown_preview_enabled())
+    }
+
+    pub fn word_wrap_control_available(&self) -> bool {
+        self.documents.active().is_some() && !self.markdown_preview_enabled()
+    }
+
+    pub fn toggle_markdown_preview(&mut self) {
+        let Some(document) = self.documents.active_mut() else {
+            return;
+        };
+        if !document.is_markdown() {
+            document.markdown_preview.set_enabled(false);
+            return;
+        }
+
+        let enabled = !document.markdown_preview.is_enabled();
+        document.markdown_preview.set_enabled(enabled);
+        if enabled
+            && matches!(self.wants_search.kind, StateSearchKind::Search | StateSearchKind::Replace)
+        {
+            self.wants_search.kind = StateSearchKind::Hidden;
+        }
+    }
+
+    pub fn disable_markdown_preview(&mut self) {
+        if let Some(document) = self.documents.active_mut() {
+            document.markdown_preview.set_enabled(false);
+        }
+    }
 }
 
 pub fn draw_add_untitled_document(ctx: &mut Context, state: &mut State) {
@@ -286,5 +322,30 @@ pub fn draw_error_log(ctx: &mut Context, state: &mut State) {
     }
     if ctx.modal_end() {
         state.error_log_count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edit::lsh::LANGUAGES;
+
+    #[test]
+    fn preview_hides_word_wrap_control_without_changing_document_setting() {
+        let mut state = State::new().unwrap();
+        let document = state.documents.add_untitled().unwrap();
+        let markdown = LANGUAGES.iter().find(|language| language.id == "markdown").unwrap();
+        document.buffer.borrow_mut().set_language(Some(markdown));
+        document.buffer.borrow_mut().set_word_wrap(true);
+
+        assert!(state.word_wrap_control_available());
+        state.toggle_markdown_preview();
+
+        assert!(!state.word_wrap_control_available());
+        assert!(state.documents.active().unwrap().buffer.borrow().is_word_wrap_enabled());
+
+        state.toggle_markdown_preview();
+        assert!(state.word_wrap_control_available());
+        assert!(state.documents.active().unwrap().buffer.borrow().is_word_wrap_enabled());
     }
 }

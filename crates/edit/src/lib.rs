@@ -21,6 +21,7 @@ pub mod icu;
 pub mod input;
 pub mod json;
 pub mod lsh;
+pub mod markdown;
 pub mod oklab;
 pub mod path;
 pub mod simd;
